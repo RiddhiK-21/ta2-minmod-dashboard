@@ -15,6 +15,7 @@ import statistics
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import requests
 
@@ -475,9 +476,17 @@ def get_samples(paper_id: str, site_id: str, elements: tuple[str, ...]) -> list[
         {"site_id": site_id, "limit": 0},
         timeout=TIMEOUT_SAMPLES,
     )
+    samples = flatten_samples(data.get("items", []), elements)
+    samples.sort(
+        key=lambda s: (nulls_last(s["sample_name"]), nulls_last(s["analysis_id"]))
+    )
+    return samples
 
+
+def flatten_samples(items: list[dict], elements: tuple[str, ...]) -> list[dict]:
+    """One row per graded, non-deleted reading of `elements` in API samples."""
     samples = []
-    for sample in data.get("items", []):
+    for sample in items:
         if sample.get("is_deleted"):
             continue
         for ai, analysis in enumerate(sample.get("analyses") or []):
@@ -496,6 +505,7 @@ def get_samples(paper_id: str, site_id: str, elements: tuple[str, ...]) -> list[
                     {
                         # no per-reading id in the API; position is unique
                         "measurement_id": f"{sample['id']}#{ai}#{ei}",
+                        "site_id": sample.get("mineral_site_id"),
                         "sample_id": sample.get("sample_id"),
                         "sample_name": sample.get("sample_name"),
                         "mineral": sample.get("mineral"),
@@ -506,9 +516,6 @@ def get_samples(paper_id: str, site_id: str, elements: tuple[str, ...]) -> list[
                         "analytical_method": analysis.get("analytical_method"),
                     }
                 )
-    samples.sort(
-        key=lambda s: (nulls_last(s["sample_name"]), nulls_last(s["analysis_id"]))
-    )
     return samples
 
 
@@ -547,3 +554,82 @@ def summarize_grades(samples: list[dict], commodity: str) -> dict:
         "avg": statistics.mean(grades),
         "median": statistics.median(grades),
     }
+
+
+# --------------------------------------------------------------------------
+# Minimum median filter
+# --------------------------------------------------------------------------
+
+MIN_MEDIAN_CSV = Path(__file__).with_name("min_median_values.csv")
+
+
+@functools.cache
+def min_median_table() -> dict[str, float]:
+    """Element symbol -> minimum useful median grade (ppm); blank rows are skipped."""
+    with MIN_MEDIAN_CSV.open(newline="") as f:
+        return {
+            row["Element"].strip(): value
+            for row in csv.DictReader(f)
+            if (value := to_float(row["ppm"])) is not None
+        }
+
+
+def default_min_median(commodity: str | None) -> float | None:
+    """The commodity's minimum median, or None for groups and unset elements."""
+    if not commodity or len(expand(commodity)) > 1:
+        return None
+    return min_median_table().get(commodity)
+
+
+@ttl_cache(ttl_seconds=3600)
+def site_medians(paper_id: str, element: str) -> dict[str, float | None]:
+    """Median detected grade of `element` per site of `paper_id`, as the Grade
+    Summary computes it; None where the detected units differ.
+
+    One call for the whole paper. The element filter only drops samples with
+    no detected reading, which never count toward a median.
+    """
+    data = get_json(
+        f"/papers/{paper_id}/samples",
+        {"element": element, "limit": 0},
+        timeout=TIMEOUT_SAMPLES,
+    )
+    by_site = {}
+    for row in flatten_samples(data.get("items", []), (element,)):
+        by_site.setdefault(row["site_id"], []).append(row)
+
+    medians = {}
+    for site_id, rows in by_site.items():
+        units = {r.get("grade_unit") for r in detected_only(rows)}
+        medians[site_id] = (
+            None if len(units) > 1 else summarize_grades(rows, element)["median"]
+        )
+    return medians
+
+
+def filter_by_median(papers: list[dict], threshold: float) -> list[dict]:
+    """Papers (from get_papers, single element) narrowed to the sites whose
+    median is at least `threshold`; papers with none left are dropped. Each
+    keeps its `site_medians` for display.
+    """
+    with ThreadPoolExecutor(DETAIL_WORKERS) as ex:
+        medians = list(
+            ex.map(lambda p: site_medians(p["paper_id"], p["elements"][0]), papers)
+        )
+
+    kept = []
+    for paper, paper_medians in zip(papers, medians):
+        site_ids = [
+            s
+            for s in paper["site_ids"]
+            if (m := paper_medians.get(s)) is not None and m >= threshold
+        ]
+        if site_ids:
+            kept.append(
+                {
+                    **paper,
+                    "site_ids": site_ids,
+                    "site_medians": {s: paper_medians[s] for s in site_ids},
+                }
+            )
+    return kept

@@ -14,6 +14,7 @@ dash.register_page(__name__, path="/byproduct", name="By-Product Data")
 DEFAULT_COL_DEF = {"resizable": True, "sortable": True, "filter": True}
 GRID_STYLE = {"width": "100%", "height": "50vh"}
 HIDDEN = {"display": "none"}
+MIN_MEDIAN_HELP_NONE = "Select a commodity first."
 
 layout = html.Div(
     [
@@ -34,7 +35,7 @@ layout = html.Div(
                             ),
                         ),
                     ],
-                    width=4,
+                    width=3,
                 ),
                 dbc.Col(
                     [
@@ -45,7 +46,7 @@ layout = html.Div(
                             placeholder="Search Country",
                         ),
                     ],
-                    width=4,
+                    width=3,
                 ),
                 dbc.Col(
                     [
@@ -56,7 +57,34 @@ layout = html.Div(
                             placeholder="Search Deposit Type",
                         ),
                     ],
-                    width=4,
+                    width=3,
+                ),
+                dbc.Col(
+                    [
+                        dbc.Label("Min. Median (ppm)"),
+                        # disabled inputs get no hover events, so the tooltip
+                        # targets this wrapper
+                        html.Div(
+                            dbc.Input(
+                                id="bp-min-median",
+                                type="number",
+                                min=0,
+                                step="any",
+                                debounce=True,
+                                disabled=True,
+                                placeholder="No minimum",
+                            ),
+                            id="bp-min-median-wrap",
+                        ),
+                        # shown only while the box is disabled
+                        dbc.Tooltip(
+                            MIN_MEDIAN_HELP_NONE,
+                            id="bp-min-median-tooltip",
+                            target="bp-min-median-wrap",
+                            placement="bottom",
+                        ),
+                    ],
+                    width=3,
                 ),
             ]
         ),
@@ -214,7 +242,7 @@ def build_papers_grid(papers, grouped=False):
     )
 
 
-def build_deposits_grid(deposits, grouped=False):
+def build_deposits_grid(deposits, grouped=False, medians=None):
     rows = [{**d, "elements_text": element_names(d["elements"])} for d in deposits]
     column_defs = [
         {"headerName": "Deposit Name", "field": "deposit_name"},
@@ -225,6 +253,12 @@ def build_deposits_grid(deposits, grouped=False):
     ]
     if grouped:
         column_defs.append({"headerName": "Elements", "field": "elements_text"})
+    # medians come with the minimum median filter
+    if medians:
+        for row in rows:
+            median = medians.get(row["site_id"])
+            row["median"] = None if median is None else round(median, 3)
+        column_defs.append({"headerName": "Median (ppm)", "field": "median"})
     return AgGrid(
         id="bp-deposits-grid",
         style=GRID_STYLE,
@@ -377,6 +411,18 @@ def section_style(visible):
     return {} if visible else HIDDEN
 
 
+def min_median_help(commodity, default):
+    """Why the minimum median box is disabled; None when `default` is set."""
+    if not commodity:
+        return MIN_MEDIAN_HELP_NONE
+    if is_group(commodity):
+        return "The minimum median filter applies to single elements, not the PGE/REE groups."
+    if default is None:
+        name = api.element_name(commodity)
+        return f"No minimum median value is set for {name} yet, so this filter is unavailable."
+    return None
+
+
 @callback(
     Output("bp-papers-section", "style"),
     Output("bp-deposits-section", "style"),
@@ -384,14 +430,15 @@ def section_style(visible):
     Input("bp-commodity", "value"),
     Input("bp-country", "value"),
     Input("bp-deposit-type", "value"),
+    Input("bp-min-median", "value"),
     Input("bp-selected-paper", "data"),
     Input("bp-selected-deposit", "data"),
 )
-def bp_show_sections(commodity, country, deposit_type, paper, deposit):
+def bp_show_sections(commodity, country, deposit_type, min_median, paper, deposit):
     # hide sections below a changed selection right away; the data
     # callbacks clear the stores later
     trigger = dash.ctx.triggered_id
-    if trigger in ("bp-commodity", "bp-country", "bp-deposit-type"):
+    if trigger in ("bp-commodity", "bp-country", "bp-deposit-type", "bp-min-median"):
         paper = deposit = None
     elif trigger == "bp-selected-paper":
         deposit = None
@@ -421,6 +468,10 @@ def bp_load_commodities(pathname):
     Output("bp-country", "value"),
     Output("bp-deposit-type", "options"),
     Output("bp-deposit-type", "value"),
+    Output("bp-min-median", "value"),
+    Output("bp-min-median", "disabled"),
+    Output("bp-min-median-tooltip", "children"),
+    Output("bp-min-median-tooltip", "style"),
     Output("bp-papers-results", "children"),
     Output("bp-deposits-results", "children"),
     Output("bp-samples-results", "children"),
@@ -430,9 +481,11 @@ def bp_load_commodities(pathname):
     Input("bp-commodity", "value"),
     Input("bp-country", "value"),
     Input("bp-deposit-type", "value"),
+    Input("bp-min-median", "value"),
+    State("bp-min-median", "disabled"),
     prevent_initial_call=True,
 )
-def bp_update_papers(commodity, country, deposit_type):
+def bp_update_papers(commodity, country, deposit_type, min_median, min_median_disabled):
     # a new commodity starts unfiltered and rebuilds the country list
     trigger = dash.ctx.triggered_id
     new_commodity = trigger == "bp-commodity"
@@ -443,13 +496,29 @@ def bp_update_papers(commodity, country, deposit_type):
     rebuild_types = trigger in ("bp-commodity", "bp-country")
     empty = (html.Div(), html.Div(), html.Div(), None, None)
 
+    # a new commodity resets the minimum median to its default from the CSV
+    min_median_outputs = (dash.no_update,) * 4
+    if new_commodity:
+        min_median = api.default_min_median(commodity)
+        min_median_disabled = min_median is None
+        min_median_outputs = (
+            min_median,
+            min_median_disabled,
+            min_median_help(commodity, min_median),
+            # no tooltip while the box is usable
+            {} if min_median_disabled else HIDDEN,
+        )
+
     if not commodity:
-        return [], country_value, [], type_value, html.Div(), *empty
+        return [], country_value, [], type_value, *min_median_outputs, html.Div(), *empty
 
     def failed(exc):
         logger.exception("Could not load GeoChem papers for %s", commodity)
         options = [] if new_commodity else dash.no_update
-        return options, country_value, options, type_value, error_alert(exc), *empty
+        return (
+            options, country_value, options, type_value, *min_median_outputs,
+            error_alert(exc), *empty,
+        )
 
     try:
         # the type list is built from the papers before the type filter
@@ -493,11 +562,19 @@ def bp_update_papers(commodity, country, deposit_type):
             except api.GeochemAPIError as exc:
                 return failed(exc)
 
+    # an empty box means no minimum
+    if not min_median_disabled and min_median is not None:
+        try:
+            papers = api.filter_by_median(papers, min_median)
+        except api.GeochemAPIError as exc:
+            return failed(exc)
+
     children.append(
         build_papers_grid(papers, is_group(commodity)) if papers else no_results_alert()
     )
     return (
-        country_options, country_value, type_options, type_value, html.Div(children), *empty
+        country_options, country_value, type_options, type_value, *min_median_outputs,
+        html.Div(children), *empty,
     )
 
 
@@ -523,7 +600,9 @@ def bp_update_deposits(paper, commodity):
         return error_alert(exc), html.Div(), html.Div(), None
 
     deposits_grid = (
-        build_deposits_grid(deposits, is_group(commodity)) if deposits else no_results_alert()
+        build_deposits_grid(deposits, is_group(commodity), paper.get("site_medians"))
+        if deposits
+        else no_results_alert()
     )
 
     # no deposit is selected yet, so the summary is cleared
