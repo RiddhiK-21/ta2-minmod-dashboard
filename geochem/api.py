@@ -291,25 +291,70 @@ def paper_detail(paper_id: str, element: str) -> dict:
     )
 
 
+def paper_sites(papers: list[dict]) -> list[dict]:
+    """The sites of `papers` (from get_papers) that measured each paper's elements."""
+    pairs = [(p["paper_id"], e) for p in papers for e in p["elements"]]
+    with ThreadPoolExecutor(DETAIL_WORKERS) as ex:
+        details = list(ex.map(lambda pair: paper_detail(*pair), pairs))
+    return [site for detail in details for site in detail.get("sites", [])]
+
+
+def site_countries(site: dict) -> set[str]:
+    """The MinMod country ids of a site ('Q1044')."""
+    return {
+        qid
+        for c in (site.get("location_info") or {}).get("country", [])
+        if (qid := uri_qid(c.get("normalized_uri")))
+    }
+
+
 def get_countries(papers: list[dict]) -> list[dict]:
     """Dropdown options for the countries of the sites in `papers` (from get_papers).
 
     Values are MinMod ids, which the papers search accepts; labels are names.
     """
-    pairs = [(p["paper_id"], e) for p in papers for e in p["elements"]]
-    with ThreadPoolExecutor(DETAIL_WORKERS) as ex:
-        details = list(ex.map(lambda pair: paper_detail(*pair), pairs))
-
     names = get_country_names()
     countries = {}
-    for detail in details:
-        for site in detail.get("sites", []):
-            for c in (site.get("location_info") or {}).get("country", []):
-                qid = uri_qid(c.get("normalized_uri"))
-                if qid:
-                    countries[qid] = names.get(qid, c.get("observed_name") or qid)
+    for site in paper_sites(papers):
+        for c in (site.get("location_info") or {}).get("country", []):
+            qid = uri_qid(c.get("normalized_uri"))
+            if qid:
+                countries[qid] = names.get(qid, c.get("observed_name") or qid)
     return sorted(
         ({"label": name, "value": qid} for qid, name in countries.items()),
+        key=lambda o: o["label"],
+    )
+
+
+# --------------------------------------------------------------------------
+# Deposit types
+# --------------------------------------------------------------------------
+
+
+@ttl_cache(ttl_seconds=3600)
+def get_deposit_type_names() -> dict[str, str]:
+    """MinMod deposit type id -> display name ('Q380' -> 'MVT zinc-lead')."""
+    return {uri_qid(d["uri"]): d["name"] for d in get_json("/deposit-types")}
+
+
+def get_deposit_types(papers: list[dict], country: str | None = None) -> list[dict]:
+    """Dropdown options for the deposit types of the sites in `papers`, only
+    those in `country` when given (the same site must match both).
+
+    Only types normalized to the MinMod vocabulary are offered (about half the
+    sites); the papers search can't match raw labels like 'MVT'.
+    """
+    names = get_deposit_type_names()
+    types = {}
+    for site in paper_sites(papers):
+        if country and country not in site_countries(site):
+            continue
+        for d in site.get("deposit_type_candidate") or []:
+            qid = uri_qid(d.get("normalized_uri"))
+            if qid:
+                types[qid] = names.get(qid, d.get("observed_name") or qid)
+    return sorted(
+        ({"label": name, "value": qid} for qid, name in types.items()),
         key=lambda o: o["label"],
     )
 
@@ -319,22 +364,29 @@ def get_countries(papers: list[dict]) -> list[dict]:
 # --------------------------------------------------------------------------
 
 
-def get_papers(commodity: str, country: str | None = None) -> list[dict]:
+def get_papers(
+    commodity: str, country: str | None = None, deposit_type: str | None = None
+) -> list[dict]:
     """Papers with a reading of `commodity` (a symbol or group), each listing
-    the `elements` it matched. With `country`, a site in that country must
-    have measured the element.
+    the `elements` it matched and the `site_ids` of its matching sites. With
+    `country` / `deposit_type`, one site must match them and have measured
+    the element.
     """
     elements = expand(commodity)
     if len(elements) == 1:
-        results = [papers_for_element(elements[0], country)]
+        results = [papers_for_element(elements[0], country, deposit_type)]
     else:
         with ThreadPoolExecutor(DETAIL_WORKERS) as ex:
-            results = list(ex.map(lambda e: papers_for_element(e, country), elements))
+            results = list(
+                ex.map(lambda e: papers_for_element(e, country, deposit_type), elements)
+            )
 
     papers = {}
     for element, element_papers in zip(elements, results):
         for p in element_papers:
-            papers.setdefault(p["paper_id"], {**p, "elements": []})["elements"].append(element)
+            paper = papers.setdefault(p["paper_id"], {**p, "elements": [], "site_ids": []})
+            paper["elements"].append(element)
+            paper["site_ids"].extend(s for s in p["site_ids"] if s not in paper["site_ids"])
 
     papers = list(papers.values())
     papers.sort(
@@ -343,11 +395,16 @@ def get_papers(commodity: str, country: str | None = None) -> list[dict]:
     return papers
 
 
-def papers_for_element(element: str, country: str | None) -> list[dict]:
-    """/papers for one element, reduced to the fields the grid shows."""
+def papers_for_element(
+    element: str, country: str | None, deposit_type: str | None
+) -> list[dict]:
+    """/papers for one element, reduced to the fields the grid shows plus the
+    ids of the sites that matched."""
     params = {"element": element, "include_bdl": "true", "limit": 0}
     if country:
         params["country"] = country
+    if deposit_type:
+        params["deposit_type"] = deposit_type
 
     return [
         {
@@ -356,16 +413,26 @@ def papers_for_element(element: str, country: str | None) -> list[dict]:
             "journal": p.get("journal"),
             "year": resolve_year(p.get("year")),
             "doi": p.get("doi"),
+            "site_ids": [s["id"] for s in p.get("sites", [])],
         }
         for p in get_json("/papers", params)
     ]
 
 
-def get_deposits(paper_id: str, elements: list[str]) -> list[dict]:
-    """Sites in `paper_id` that measured any of `elements`, each listing which."""
+def get_deposits(
+    paper_id: str, elements: list[str], site_ids: list[str] | None = None
+) -> list[dict]:
+    """Sites in `paper_id` that measured any of `elements`, each listing which.
+
+    With `site_ids` (a paper's from get_papers), only those sites, so the
+    deposits honour the filters that listed the paper.
+    """
+    keep = set(site_ids) if site_ids is not None else None
     sites = {}
     for element in elements:
         for site in paper_detail(paper_id, element).get("sites", []):
+            if keep is not None and site["id"] not in keep:
+                continue
             sites.setdefault(site["id"], (site, []))[1].append(element)
 
     deposits = []

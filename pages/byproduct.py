@@ -47,6 +47,17 @@ layout = html.Div(
                     ],
                     width=4,
                 ),
+                dbc.Col(
+                    [
+                        dbc.Label("Deposit Type"),
+                        dcc.Dropdown(
+                            id="bp-deposit-type",
+                            options=[],
+                            placeholder="Search Deposit Type",
+                        ),
+                    ],
+                    width=4,
+                ),
             ]
         ),
         # error when the commodity list can't load
@@ -372,14 +383,15 @@ def section_style(visible):
     Output("bp-samples-section", "style"),
     Input("bp-commodity", "value"),
     Input("bp-country", "value"),
+    Input("bp-deposit-type", "value"),
     Input("bp-selected-paper", "data"),
     Input("bp-selected-deposit", "data"),
 )
-def bp_show_sections(commodity, country, paper, deposit):
+def bp_show_sections(commodity, country, deposit_type, paper, deposit):
     # hide sections below a changed selection right away; the data
     # callbacks clear the stores later
     trigger = dash.ctx.triggered_id
-    if trigger in ("bp-commodity", "bp-country"):
+    if trigger in ("bp-commodity", "bp-country", "bp-deposit-type"):
         paper = deposit = None
     elif trigger == "bp-selected-paper":
         deposit = None
@@ -407,6 +419,8 @@ def bp_load_commodities(pathname):
 @callback(
     Output("bp-country", "options"),
     Output("bp-country", "value"),
+    Output("bp-deposit-type", "options"),
+    Output("bp-deposit-type", "value"),
     Output("bp-papers-results", "children"),
     Output("bp-deposits-results", "children"),
     Output("bp-samples-results", "children"),
@@ -415,25 +429,33 @@ def bp_load_commodities(pathname):
     Output("bp-selected-deposit", "data", allow_duplicate=True),
     Input("bp-commodity", "value"),
     Input("bp-country", "value"),
+    Input("bp-deposit-type", "value"),
     prevent_initial_call=True,
 )
-def bp_update_papers(commodity, country):
+def bp_update_papers(commodity, country, deposit_type):
     # a new commodity starts unfiltered and rebuilds the country list
-    new_commodity = dash.ctx.triggered_id == "bp-commodity"
+    trigger = dash.ctx.triggered_id
+    new_commodity = trigger == "bp-commodity"
     if new_commodity:
-        country = None
-    country_value = None if new_commodity else dash.no_update
+        country = deposit_type = None
+    country_value = type_value = None if new_commodity else dash.no_update
+    # the deposit type list depends on the commodity and country
+    rebuild_types = trigger in ("bp-commodity", "bp-country")
     empty = (html.Div(), html.Div(), html.Div(), None, None)
 
     if not commodity:
-        return [], country_value, html.Div(), *empty
+        return [], country_value, [], type_value, html.Div(), *empty
 
-    try:
-        papers = api.get_papers(commodity, country)
-    except api.GeochemAPIError as exc:
+    def failed(exc):
         logger.exception("Could not load GeoChem papers for %s", commodity)
         options = [] if new_commodity else dash.no_update
-        return options, country_value, error_alert(exc), *empty
+        return options, country_value, options, type_value, error_alert(exc), *empty
+
+    try:
+        # the type list is built from the papers before the type filter
+        papers = api.get_papers(commodity, country, None if rebuild_types else deposit_type)
+    except api.GeochemAPIError as exc:
+        return failed(exc)
 
     # the country list depends only on the commodity, so it is built from the
     # unfiltered papers; failing it must not hide the papers
@@ -448,10 +470,35 @@ def bp_update_papers(commodity, country):
             children.append(
                 dbc.Alert([html.Strong("Country filter unavailable. "), str(exc)], color="warning")
             )
+
+    type_options = dash.no_update
+    if rebuild_types:
+        try:
+            type_options = api.get_deposit_types(papers, country)
+        except api.GeochemAPIError as exc:
+            logger.exception("Could not load GeoChem deposit types for %s", commodity)
+            type_options = []
+            children.append(
+                dbc.Alert(
+                    [html.Strong("Deposit type filter unavailable. "), str(exc)],
+                    color="warning",
+                )
+            )
+        # a type the new country doesn't have is cleared, not left to match nothing
+        if deposit_type and deposit_type not in {o["value"] for o in type_options}:
+            deposit_type = type_value = None
+        if deposit_type:
+            try:
+                papers = api.get_papers(commodity, country, deposit_type)
+            except api.GeochemAPIError as exc:
+                return failed(exc)
+
     children.append(
         build_papers_grid(papers, is_group(commodity)) if papers else no_results_alert()
     )
-    return country_options, country_value, html.Div(children), *empty
+    return (
+        country_options, country_value, type_options, type_value, html.Div(children), *empty
+    )
 
 
 @callback(
@@ -469,7 +516,8 @@ def bp_update_deposits(paper, commodity):
 
     paper_id = paper["paper_id"]
     try:
-        deposits = api.get_deposits(paper_id, paper["elements"])
+        # only the sites that matched the country / deposit type filters
+        deposits = api.get_deposits(paper_id, paper["elements"], paper.get("site_ids"))
     except api.GeochemAPIError as exc:
         logger.exception("Could not load GeoChem deposits for %s", paper_id)
         return error_alert(exc), html.Div(), html.Div(), None
