@@ -19,3 +19,32 @@
 #aggregation-slider .rc-slider-mark-text {
     font-size: 15px;
 }
+/* By-Product: match the Min. Median input to the dcc.Dropdown filters */
+#bp-min-median {
+    height: 36px;
+    padding: 0 10px;
+    color: #333;
+    background-color: #fff;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    box-shadow: none;
+}
+
+#bp-min-median::placeholder {
+    color: #aaa;
+    opacity: 1;
+}
+
+#bp-min-median:hover {
+    box-shadow: 0 1px 0 rgba(0, 0, 0, 0.06);
+}
+
+#bp-min-median:focus {
+    border-color: #007eff;
+    box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.075), 0 0 0 3px rgba(0, 126, 255, 0.1);
+}
+
+#bp-min-median:disabled {
+    background-color: #e9ecef;
+    box-shadow: none;
+}
