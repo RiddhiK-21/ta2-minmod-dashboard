@@ -19,7 +19,7 @@
 
 ## Introduction
 
-The MinMod Dashboard is a web app for analyzing and visualizing mineral site data. It features tools to view site statistics, map distributions, explore grade tonnage models, and download data. Users can review mineral data in tables or perform advanced searches with SPARQL queries. This platform simplifies decision-making and resource management with an all-in-one solution.
+The MinMod Dashboard is a web app for analyzing and visualizing mineral site data. It features tools to view site statistics, map distributions, explore grade tonnage models, and download data. Users can also explore by-product trace-element geochemistry reported in journal articles, or perform advanced searches with SPARQL queries. This platform simplifies decision-making and resource management with an all-in-one solution.
 
 
 <!-- For more documentation, please see [not available yet](). -->
